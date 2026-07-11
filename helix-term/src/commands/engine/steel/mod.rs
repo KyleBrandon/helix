@@ -24,6 +24,7 @@ use helix_event::register_hook;
 use helix_lsp::jsonrpc;
 use helix_view::{
     annotations::diagnostics::DiagnosticFilter,
+    decorations::{DecorationSet, PluginDecoration},
     document::{DocumentInlayHints, DocumentInlayHintsId, Mode},
     editor::{
         Action, AutoSave, BufferLine, ClippingConfiguration, ConfigEvent, CursorShapeConfig,
@@ -4015,6 +4016,11 @@ fn load_misc_api(engine: &mut Engine, generate_sources: bool) {
         .register_fn_with_ctx(CTX, "add-inlay-hint", add_inlay_hint)
         .register_fn_with_ctx(CTX, "remove-inlay-hint", remove_inlay_hint)
         .register_fn_with_ctx(CTX, "remove-inlay-hint-by-id", remove_inlay_hint_by_id)
+        .register_fn("range-highlight", deco_range_highlight)
+        .register_fn("inline-text", deco_inline_text)
+        .register_fn("overlay-text", deco_overlay)
+        .register_fn_with_ctx(CTX, "set-decorations!", set_decorations)
+        .register_fn_with_ctx(CTX, "clear-decorations!", clear_decorations)
         .register_fn("fuzzy-match", fuzzy_match);
 
     if generate_sources {
@@ -5462,6 +5468,60 @@ fn create_callback<T: TryInto<SteelVal, Error = SteelErr> + 'static>(
     };
     cx.jobs.local_callback(callback);
     Ok(())
+}
+
+// --- Generic plugin decoration channel ---------------------------------------
+// Local wrapper so we can implement Steel's `Custom` without violating the orphan
+// rule (`PluginDecoration` lives in helix-view).
+#[derive(Clone)]
+struct SteelDecoration(PluginDecoration);
+impl steel::rvals::Custom for SteelDecoration {}
+
+fn deco_range_highlight(start_byte: usize, end_byte: usize, scope: SteelString) -> SteelDecoration {
+    SteelDecoration(PluginDecoration::RangeHighlight {
+        start_byte,
+        end_byte,
+        scope: scope.to_string(),
+    })
+}
+
+fn deco_inline_text(byte: usize, text: SteelString, scope: Option<SteelString>) -> SteelDecoration {
+    SteelDecoration(PluginDecoration::InlineText {
+        byte,
+        text: text.to_string(),
+        scope: scope.map(|s| s.to_string()),
+    })
+}
+
+fn deco_overlay(
+    byte: usize,
+    replacement: SteelString,
+    scope: Option<SteelString>,
+) -> SteelDecoration {
+    SteelDecoration(PluginDecoration::Overlay {
+        byte,
+        replacement: replacement.to_string(),
+        scope: scope.map(|s| s.to_string()),
+    })
+}
+
+/// Replace the decorations for `namespace` on `doc_id` (push model: recomputed each change).
+fn set_decorations(
+    cx: &mut Context,
+    doc_id: DocumentId,
+    namespace: SteelString,
+    decorations: Vec<SteelDecoration>,
+) {
+    if let Some(doc) = cx.editor.documents.get_mut(&doc_id) {
+        let set = DecorationSet::new(decorations.into_iter().map(|d| d.0).collect());
+        doc.set_plugin_decorations(namespace.to_string(), set);
+    }
+}
+
+fn clear_decorations(cx: &mut Context, doc_id: DocumentId, namespace: SteelString) {
+    if let Some(doc) = cx.editor.documents.get_mut(&doc_id) {
+        doc.clear_plugin_decorations(&namespace);
+    }
 }
 
 // "add-inlay-hint",

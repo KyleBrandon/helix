@@ -286,6 +286,58 @@
 ;;
 (define add-inlay-hint helix.add-inlay-hint)
 
+;;;; Plugin decoration channel ;;;;
+
+(provide range-highlight)
+;;@doc
+;; Build a range-highlight decoration: restyle the byte range [start-byte, end-byte)
+;; with the given theme `scope`. Byte offsets (tree-sitter native) are converted to
+;; char indices at render time.
+;;
+;;```scheme
+;;(range-highlight start-byte end-byte scope) -> Decoration?
+;;```
+(define range-highlight helix.range-highlight)
+
+(provide inline-text)
+;;@doc
+;; Build an inline-text decoration: virtual text inserted before `byte`, styled by
+;; the optional theme `scope`. (Rendered once STEP 3 wires the inline read path.)
+;;
+;;```scheme
+;;(inline-text byte text scope) -> Decoration?
+;;```
+(define inline-text helix.inline-text)
+
+(provide overlay-text)
+;;@doc
+;; Build an overlay decoration: substitute rendering for the single grapheme at `byte`.
+;; A replacement of "" conceals it. (Rendered once STEP 3 wires the overlay read path.)
+;;
+;;```scheme
+;;(overlay-text byte replacement scope) -> Decoration?
+;;```
+(define overlay-text helix.overlay-text)
+
+(provide set-decorations!)
+;;@doc
+;; Replace the decorations for `namespace` on `doc-id` with `decorations` (a list built
+;; from range-highlight / inline-text / overlay-text). Push model: call on document edits.
+;;
+;;```scheme
+;;(set-decorations! doc-id namespace decorations) -> void
+;;```
+(define set-decorations! helix.set-decorations!)
+
+(provide clear-decorations!)
+;;@doc
+;; Remove all decorations for `namespace` on `doc-id`.
+;;
+;;```scheme
+;;(clear-decorations! doc-id namespace) -> void
+;;```
+(define clear-decorations! helix.clear-decorations!)
+
 (provide remove-inlay-hint)
 ;;@doc
 ;;

@@ -509,6 +509,15 @@ impl View {
             }
         }
 
+        // STEP 3: plugin inline-text + overlay decorations, anti-conceal filtered.
+        // Range highlights are read in EditorView (overlay-highlight assembly); inline/overlay
+        // annotations belong here, where `&self` (the View) makes the cursor line available:
+        //   let cursor = doc.selection(self.id).primary().cursor(doc.text().slice(..));
+        //   let skip_line = Some(doc.text().slice(..).char_to_line(cursor));
+        //   for set in doc.plugin_decorations().values() {
+        //       set.add_annotations(&mut text_annotations, doc.text().slice(..), theme, skip_line);
+        //   }
+
         let width = self.inner_width(doc);
         let enable_cursor_line = self
             .diagnostics_handler

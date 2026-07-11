@@ -154,6 +154,17 @@ impl EditorView {
 
             Self::doc_diagnostics_highlights_into(doc, theme, &mut overlays);
 
+            // Plugin-contributed range highlights (e.g. the markdown renderer). Read-time,
+            // line-granularity anti-conceal: reveal the raw line under this view's cursor.
+            {
+                let text = doc.text().slice(..);
+                let cursor = doc.selection(view.id).primary().cursor(text);
+                let anticonceal_line = Some(text.char_to_line(cursor));
+                for set in doc.plugin_decorations().values() {
+                    overlays.push(set.overlay_highlights(text, theme, anticonceal_line));
+                }
+            }
+
             if is_focused {
                 if config.lsp.auto_document_highlight {
                     if let Some(overlay) = Self::doc_document_highlights(doc, view, theme) {

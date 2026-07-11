@@ -151,6 +151,9 @@ pub struct Document {
     pub(crate) inlay_hints: HashMap<ViewId, DocumentInlayHints>,
     /// Jump label overlays for each view.
     pub(crate) jump_labels: HashMap<ViewId, Vec<Overlay>>,
+    /// Decorations contributed by plugins, keyed by namespace. Read at render time by
+    /// `View::text_annotations` (inline/overlay) and `EditorView` (range highlights).
+    pub(crate) plugin_decorations: crate::decorations::Store,
     /// LSP document highlights for each view, stored as char ranges.
     pub(crate) document_highlights: HashMap<ViewId, DocumentHighlights>,
     /// LSP code action hints for each view.
@@ -771,6 +774,7 @@ impl Document {
             name: None,
             readonly: false,
             jump_labels: HashMap::new(),
+            plugin_decorations: crate::decorations::Store::default(),
             document_highlights: HashMap::new(),
             code_action_hints: HashSet::new(),
             color_swatches: None,
@@ -2440,6 +2444,23 @@ impl Document {
 
     pub fn set_jump_labels(&mut self, view_id: ViewId, labels: Vec<Overlay>) {
         self.jump_labels.insert(view_id, labels);
+    }
+
+    /// Replace one namespace's plugin decorations wholesale (push model: recomputed each change).
+    pub fn set_plugin_decorations(
+        &mut self,
+        namespace: String,
+        set: crate::decorations::DecorationSet,
+    ) {
+        self.plugin_decorations.insert(namespace, set);
+    }
+
+    pub fn clear_plugin_decorations(&mut self, namespace: &str) {
+        self.plugin_decorations.remove(namespace);
+    }
+
+    pub fn plugin_decorations(&self) -> &crate::decorations::Store {
+        &self.plugin_decorations
     }
 
     pub fn remove_jump_labels(&mut self, view_id: ViewId) {
