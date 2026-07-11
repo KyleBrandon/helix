@@ -11,12 +11,13 @@
 //! against current text (the store is recomputed on every content change).
 
 use std::collections::HashMap;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 use helix_core::syntax::OverlayHighlights;
 use helix_core::text_annotations::{InlineAnnotation, Overlay, TextAnnotations};
 use helix_core::RopeSlice;
 
+use crate::graphics::Style;
 use crate::theme::Theme;
 
 /// One decoration a plugin asks for. Byte offsets, resolved to char/highlight at read time.
@@ -43,6 +44,15 @@ pub enum PluginDecoration {
         byte: usize,
         replacement: String,
         scope: Option<String>,
+    },
+    /// Fill the **full screen width** of every line spanned by `[start_byte, end_byte]` with the
+    /// background of a theme `scope`. Unlike `RangeHighlight` (which only tints the cells holding
+    /// text, leaving a ragged right edge), this fills past the text to the right margin — for code
+    /// blocks, callouts, etc. Read as a per-line `Decoration` in `EditorView`.
+    LineBackground {
+        start_byte: usize,
+        end_byte: usize,
+        scope: String,
     },
 }
 
@@ -110,6 +120,50 @@ impl DecorationSet {
         out
     }
 
+    /// Resolve `LineBackground` decorations to `(inclusive doc-line range, style)`. Read at render
+    /// time by `EditorView` as a full-width per-line decoration. Scopes the theme doesn't define are
+    /// skipped. There is deliberately **no** anti-conceal here: a background hides nothing, so it
+    /// stays put under the cursor line.
+    pub fn line_backgrounds(
+        &self,
+        text: RopeSlice,
+        theme: &Theme,
+    ) -> Vec<(RangeInclusive<usize>, Style)> {
+        self.line_background_line_ranges(text)
+            .into_iter()
+            .filter_map(|(lines, scope)| theme.try_get(scope).map(|style| (lines, style)))
+            .collect()
+    }
+
+    /// Testable core of the line-background read path (theme resolution factored out):
+    /// byte->char->line conversion, clamped to the rope.
+    fn line_background_line_ranges<'a>(
+        &'a self,
+        text: RopeSlice,
+    ) -> Vec<(RangeInclusive<usize>, &'a str)> {
+        let len_bytes = text.len_bytes();
+        let mut out = Vec::new();
+        for deco in &self.decorations {
+            if let PluginDecoration::LineBackground {
+                start_byte,
+                end_byte,
+                scope,
+            } = deco
+            {
+                let start = text.byte_to_char((*start_byte).min(len_bytes));
+                let end = text.byte_to_char((*end_byte).min(len_bytes));
+                // `end` is exclusive and a block's range usually includes its trailing newline, so
+                // `char_to_line(end)` would land on the next line. Cover through the line of the
+                // last *included* char instead.
+                let last = end.saturating_sub(1).max(start);
+                out.push((
+                    text.char_to_line(start)..=text.char_to_line(last),
+                    scope.as_str(),
+                ));
+            }
+        }
+        out
+    }
 }
 
 /// namespace -> decorations, as stored on a `Document`.
@@ -189,7 +243,8 @@ pub fn resolve_annotations(store: &Store, text: RopeSlice) -> ResolvedAnnotation
                     let char_idx = text.byte_to_char((*byte).min(len_bytes));
                     push_grouped(&mut overlays, scope, Overlay::new(char_idx, replacement.as_str()));
                 }
-                PluginDecoration::RangeHighlight { .. } => {}
+                // Not inline/overlay annotations — read via other paths in EditorView.
+                PluginDecoration::RangeHighlight { .. } | PluginDecoration::LineBackground { .. } => {}
             }
         }
     }
@@ -288,6 +343,25 @@ mod tests {
         let set = DecorationSet::new(vec![rh(10, 14, "c"), rh(0, 4, "a"), rh(5, 9, "b")]);
         let ranges = set.range_highlight_char_ranges(text, None);
         assert_eq!(ranges, vec![("a", 0..4), ("b", 5..9), ("c", 10..14)]);
+    }
+
+    #[test]
+    fn line_backgrounds_cover_the_spanned_doc_lines() {
+        // line 0: "# h", line 1: "```", line 2: "code", line 3: "```", line 4: "after"
+        let rope = Rope::from_str("# h\n```\ncode\n```\nafter\n");
+        let text = rope.slice(..);
+        // byte 4 = start of line 1 ('`'); byte 17 = start of line 4 ("after"), i.e. one past the
+        // block's trailing newline (the exclusive end tree-sitter reports). The background must
+        // still stop at line 3, not spill onto line 4.
+        let set = DecorationSet::new(vec![PluginDecoration::LineBackground {
+            start_byte: 4,
+            end_byte: 17,
+            scope: "ui.background".to_string(),
+        }]);
+        assert_eq!(
+            set.line_background_line_ranges(text),
+            vec![(1..=3, "ui.background")]
+        );
     }
 
     #[test]

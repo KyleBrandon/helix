@@ -4019,6 +4019,7 @@ fn load_misc_api(engine: &mut Engine, generate_sources: bool) {
         .register_fn("range-highlight", deco_range_highlight)
         .register_fn("inline-text", deco_inline_text)
         .register_fn("overlay-text", deco_overlay)
+        .register_fn("line-background", deco_line_background)
         .register_fn_with_ctx(CTX, "set-decorations!", set_decorations)
         .register_fn_with_ctx(CTX, "clear-decorations!", clear_decorations)
         .register_fn("fuzzy-match", fuzzy_match);
@@ -5502,6 +5503,14 @@ fn deco_overlay(
         byte,
         replacement: replacement.to_string(),
         scope: scope.map(|s| s.to_string()),
+    })
+}
+
+fn deco_line_background(start_byte: usize, end_byte: usize, scope: SteelString) -> SteelDecoration {
+    SteelDecoration(PluginDecoration::LineBackground {
+        start_byte,
+        end_byte,
+        scope: scope.to_string(),
     })
 }
 

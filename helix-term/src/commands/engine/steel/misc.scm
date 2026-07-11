@@ -320,6 +320,17 @@
 ;;```
 (define overlay-text helix.overlay-text)
 
+(provide line-background)
+;;@doc
+;; Build a line-background decoration: fill the full screen width of every line spanned by the byte
+;; range [start-byte, end-byte] with the background of the theme `scope`. Unlike `range-highlight`
+;; (which only tints text cells), this fills to the right margin — for code blocks, callouts, etc.
+;;
+;;```scheme
+;;(line-background start-byte end-byte scope) -> Decoration?
+;;```
+(define line-background helix.line-background)
+
 (provide set-decorations!)
 ;;@doc
 ;; Replace the decorations for `namespace` on `doc-id` with `decorations` (a list built

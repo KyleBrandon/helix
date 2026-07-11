@@ -99,6 +99,29 @@ impl EditorView {
             let text_annotations = view.text_annotations(doc, Some(theme));
             let mut decorations = DecorationManager::default();
 
+            // Plugin-contributed full-width line backgrounds (e.g. markdown code blocks, callouts).
+            // Added before the cursorline so the cursorline still wins on the active line.
+            {
+                let text = doc.text().slice(..);
+                let mut line_backgrounds = Vec::new();
+                for set in doc.plugin_decorations().values() {
+                    line_backgrounds.extend(set.line_backgrounds(text, theme));
+                }
+                if !line_backgrounds.is_empty() {
+                    let line_decoration = move |renderer: &mut TextRenderer, pos: LinePos| {
+                        for (lines, style) in &line_backgrounds {
+                            if lines.contains(&pos.doc_line) {
+                                renderer.set_style(
+                                    Rect::new(inner.x, pos.visual_line, inner.width, 1),
+                                    *style,
+                                );
+                            }
+                        }
+                    };
+                    decorations.add_decoration(line_decoration);
+                }
+            }
+
             if is_focused && config.cursorline {
                 decorations.add_decoration(Self::cursorline(doc, view, theme));
             }
