@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use helix_core::syntax::OverlayHighlights;
+use helix_core::text_annotations::{InlineAnnotation, Overlay, TextAnnotations};
 use helix_core::RopeSlice;
 
 use crate::theme::Theme;
@@ -33,8 +34,11 @@ pub enum PluginDecoration {
         text: String,
         scope: Option<String>,
     },
-    /// Substitute rendering for the single grapheme at `byte`; `replacement == ""` conceals.
-    /// Maps to `Overlay`. (STEP 3)
+    /// Substitute rendering for the single grapheme at `byte`. Maps to `Overlay`. (STEP 3)
+    ///
+    /// `replacement` must be a single, **non-empty** grapheme: Helix has no zero-width grapheme
+    /// (`grapheme_width` floors width at 1 and panics on `""`), so an empty replacement cannot
+    /// conceal and is dropped at resolve time. To hide a marker, substitute a space.
     Overlay {
         byte: usize,
         replacement: String,
@@ -106,16 +110,126 @@ impl DecorationSet {
         out
     }
 
-    // STEP 3 read path (wired from `View::text_annotations`):
-    //   pub fn add_annotations(&self, annotations: &mut TextAnnotations, text: RopeSlice,
-    //                          theme: &Theme, skip_line: Option<usize>) { ... }
-    // - InlineText  -> annotations.add_inline_annotations(&[InlineAnnotation::new(char, text)], scope)
-    // - Overlay     -> annotations.add_overlay(&[Overlay { char_idx, grapheme }], scope)
-    // Same byte->char + skip_line filtering as above.
 }
 
 /// namespace -> decorations, as stored on a `Document`.
 pub type Store = HashMap<String, DecorationSet>;
+
+/// STEP 3: char-resolved inline-text + overlay annotations, materialized from a whole [`Store`]
+/// and ready to be handed to a [`TextAnnotations`].
+///
+/// `TextAnnotations` borrows its annotation slices (`&'a [InlineAnnotation]` / `&'a [Overlay]`),
+/// so the data must outlive the render frame — it cannot be built as a temporary in the read path.
+/// We therefore resolve byte->char once here (rebuilt only when the store changes) and let the
+/// renderer borrow it. Scope resolution and anti-conceal are deferred to read time
+/// (see [`ResolvedAnnotations::add_to`]) so cursor moves and theme changes need no rebuild.
+///
+/// Annotations are grouped by scope so each scope becomes at most a couple of layers (rather than
+/// one layer per decoration), keeping `TextAnnotations` lookups cheap on decoration-heavy docs.
+#[derive(Debug, Default)]
+pub struct ResolvedAnnotations {
+    /// (scope, annotations sorted ascending by `char_idx`)
+    inline: Vec<(Option<String>, Vec<InlineAnnotation>)>,
+    overlays: Vec<(Option<String>, Vec<Overlay>)>,
+}
+
+impl ResolvedAnnotations {
+    /// STEP 3 read path. Add every inline/overlay layer to `annotations`, resolving each scope
+    /// against `theme` (deferred here so a `:theme` change needs no recompute) and dropping any
+    /// annotation on `skip_line` (read-time, line-granularity anti-conceal — mirrors the
+    /// range-highlight path). Borrowed slices come from `self`, which lives as long as the frame.
+    pub fn add_to<'a>(
+        &'a self,
+        annotations: &mut TextAnnotations<'a>,
+        text: RopeSlice,
+        theme: Option<&Theme>,
+        skip_line: Option<usize>,
+    ) {
+        for (scope, layer) in &self.inline {
+            let highlight = scope
+                .as_deref()
+                .and_then(|scope| theme.and_then(|t| t.find_highlight(scope)));
+            for slice in split_skipping_line(layer, |a| a.char_idx, text, skip_line) {
+                annotations.add_inline_annotations(slice, highlight);
+            }
+        }
+        for (scope, layer) in &self.overlays {
+            let highlight = scope
+                .as_deref()
+                .and_then(|scope| theme.and_then(|t| t.find_highlight(scope)));
+            for slice in split_skipping_line(layer, |a| a.char_idx, text, skip_line) {
+                annotations.add_overlay(slice, highlight);
+            }
+        }
+    }
+}
+
+/// Materialize the inline-text + overlay decorations of every namespace in `store` into
+/// char-resolved, scope-grouped layers. `RangeHighlight`s are ignored here — they take the
+/// STEP 1 read path in `EditorView`. Namespaces are visited in sorted order for determinism.
+pub fn resolve_annotations(store: &Store, text: RopeSlice) -> ResolvedAnnotations {
+    let len_bytes = text.len_bytes();
+    let mut inline: Vec<(Option<String>, Vec<InlineAnnotation>)> = Vec::new();
+    let mut overlays: Vec<(Option<String>, Vec<Overlay>)> = Vec::new();
+
+    let mut namespaces: Vec<&String> = store.keys().collect();
+    namespaces.sort();
+    for namespace in namespaces {
+        for deco in &store[namespace].decorations {
+            match deco {
+                PluginDecoration::InlineText { byte, text: t, scope } => {
+                    let char_idx = text.byte_to_char((*byte).min(len_bytes));
+                    push_grouped(&mut inline, scope, InlineAnnotation::new(char_idx, t.as_str()));
+                }
+                PluginDecoration::Overlay { byte, replacement, scope } => {
+                    // Empty replacements would panic `grapheme_width`; drop them (see `Overlay`).
+                    if replacement.is_empty() {
+                        continue;
+                    }
+                    let char_idx = text.byte_to_char((*byte).min(len_bytes));
+                    push_grouped(&mut overlays, scope, Overlay::new(char_idx, replacement.as_str()));
+                }
+                PluginDecoration::RangeHighlight { .. } => {}
+            }
+        }
+    }
+
+    for (_, layer) in inline.iter_mut() {
+        layer.sort_by_key(|a| a.char_idx);
+    }
+    for (_, layer) in overlays.iter_mut() {
+        layer.sort_by_key(|a| a.char_idx);
+    }
+    ResolvedAnnotations { inline, overlays }
+}
+
+/// Append `item` to the layer for `scope`, creating that layer if it is the first of its scope.
+fn push_grouped<T>(groups: &mut Vec<(Option<String>, Vec<T>)>, scope: &Option<String>, item: T) {
+    match groups.iter_mut().find(|(s, _)| s == scope) {
+        Some((_, layer)) => layer.push(item),
+        None => groups.push((scope.clone(), vec![item])),
+    }
+}
+
+/// Split a `char_idx`-sorted layer into the (at most) two contiguous runs that do **not** fall on
+/// `skip_line`, for read-time anti-conceal. Because the layer is sorted and `char_to_line` is
+/// monotonic, the skip-line entries form one contiguous middle run, found by two binary searches.
+/// Empty slices are returned as-is; the `TextAnnotations` adders ignore them.
+fn split_skipping_line<'a, T>(
+    layer: &'a [T],
+    char_idx_of: impl Fn(&T) -> usize,
+    text: RopeSlice,
+    skip_line: Option<usize>,
+) -> [&'a [T]; 2] {
+    match skip_line {
+        None => [layer, &[]],
+        Some(line) => {
+            let lo = layer.partition_point(|a| text.char_to_line(char_idx_of(a)) < line);
+            let hi = layer.partition_point(|a| text.char_to_line(char_idx_of(a)) <= line);
+            [&layer[..lo], &layer[hi..]]
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -174,6 +288,86 @@ mod tests {
         let set = DecorationSet::new(vec![rh(10, 14, "c"), rh(0, 4, "a"), rh(5, 9, "b")]);
         let ranges = set.range_highlight_char_ranges(text, None);
         assert_eq!(ranges, vec![("a", 0..4), ("b", 5..9), ("c", 10..14)]);
+    }
+
+    #[test]
+    fn resolve_groups_by_scope_and_converts_bytes() {
+        // "café" = 5 bytes / 4 chars, so byte 6 (line 2) resolves to char 5.
+        let rope = Rope::from_str("café\n# x");
+        let text = rope.slice(..);
+        let mut store = Store::default();
+        store.insert(
+            "ns".into(),
+            DecorationSet::new(vec![
+                PluginDecoration::Overlay {
+                    byte: 6,
+                    replacement: "H".into(),
+                    scope: Some("markup.heading.1".into()),
+                },
+                PluginDecoration::InlineText {
+                    byte: 6,
+                    text: "»".into(),
+                    scope: Some("markup.heading.1".into()),
+                },
+                // RangeHighlight is ignored by resolve (STEP 1 path).
+                rh(0, 4, "ignored"),
+            ]),
+        );
+        let resolved = resolve_annotations(&store, text);
+        assert_eq!(resolved.overlays.len(), 1);
+        assert_eq!(resolved.overlays[0].0.as_deref(), Some("markup.heading.1"));
+        assert_eq!(resolved.overlays[0].1[0].char_idx, 5);
+        assert_eq!(resolved.inline.len(), 1);
+        assert_eq!(resolved.inline[0].1[0].char_idx, 5);
+    }
+
+    #[test]
+    fn empty_overlay_replacement_is_dropped() {
+        // A zero-width overlay would panic `grapheme_width` at render — resolve must drop it.
+        let rope = Rope::from_str("## x");
+        let text = rope.slice(..);
+        let mut store = Store::default();
+        store.insert(
+            "ns".into(),
+            DecorationSet::new(vec![
+                PluginDecoration::Overlay {
+                    byte: 0,
+                    replacement: "H".into(),
+                    scope: None,
+                },
+                PluginDecoration::Overlay {
+                    byte: 1,
+                    replacement: "".into(), // dropped
+                    scope: None,
+                },
+            ]),
+        );
+        let resolved = resolve_annotations(&store, text);
+        assert_eq!(resolved.overlays.len(), 1);
+        let chars: Vec<usize> = resolved.overlays[0].1.iter().map(|o| o.char_idx).collect();
+        assert_eq!(chars, vec![0], "the empty-replacement overlay is not materialized");
+    }
+
+    #[test]
+    fn split_skipping_line_excludes_cursor_line_run() {
+        let rope = Rope::from_str("aaa\nbbb\nccc\n");
+        let text = rope.slice(..);
+        // one overlay per line: char 0 (line 0), char 4 (line 1), char 8 (line 2).
+        let ovs = vec![Overlay::new(0, "x"), Overlay::new(4, "y"), Overlay::new(8, "z")];
+
+        let kept: Vec<usize> = split_skipping_line(&ovs, |o| o.char_idx, text, Some(1))
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|o| o.char_idx)
+            .collect();
+        assert_eq!(kept, vec![0, 8], "the cursor line's overlay is dropped");
+
+        let kept: Vec<usize> = split_skipping_line(&ovs, |o| o.char_idx, text, None)
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|o| o.char_idx)
+            .collect();
+        assert_eq!(kept, vec![0, 4, 8], "no skip line keeps everything");
     }
 
     #[test]

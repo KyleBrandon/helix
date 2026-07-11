@@ -154,6 +154,9 @@ pub struct Document {
     /// Decorations contributed by plugins, keyed by namespace. Read at render time by
     /// `View::text_annotations` (inline/overlay) and `EditorView` (range highlights).
     pub(crate) plugin_decorations: crate::decorations::Store,
+    /// Char-resolved inline/overlay annotations materialized from `plugin_decorations`.
+    /// Rebuilt whenever the store changes; borrowed as-is on cursor moves and theme changes.
+    pub(crate) plugin_annotations: crate::decorations::ResolvedAnnotations,
     /// LSP document highlights for each view, stored as char ranges.
     pub(crate) document_highlights: HashMap<ViewId, DocumentHighlights>,
     /// LSP code action hints for each view.
@@ -775,6 +778,7 @@ impl Document {
             readonly: false,
             jump_labels: HashMap::new(),
             plugin_decorations: crate::decorations::Store::default(),
+            plugin_annotations: crate::decorations::ResolvedAnnotations::default(),
             document_highlights: HashMap::new(),
             code_action_hints: HashSet::new(),
             color_swatches: None,
@@ -2453,14 +2457,28 @@ impl Document {
         set: crate::decorations::DecorationSet,
     ) {
         self.plugin_decorations.insert(namespace, set);
+        self.refresh_plugin_annotations();
     }
 
     pub fn clear_plugin_decorations(&mut self, namespace: &str) {
         self.plugin_decorations.remove(namespace);
+        self.refresh_plugin_annotations();
     }
 
     pub fn plugin_decorations(&self) -> &crate::decorations::Store {
         &self.plugin_decorations
+    }
+
+    /// Char-resolved inline/overlay annotations, read (borrowed) by `View::text_annotations`.
+    pub fn plugin_annotations(&self) -> &crate::decorations::ResolvedAnnotations {
+        &self.plugin_annotations
+    }
+
+    /// Re-materialize `plugin_annotations` (byte->char) from the current store and rope. Called
+    /// whenever the store changes; cursor moves and theme changes reuse the cache untouched.
+    fn refresh_plugin_annotations(&mut self) {
+        self.plugin_annotations =
+            crate::decorations::resolve_annotations(&self.plugin_decorations, self.text.slice(..));
     }
 
     pub fn remove_jump_labels(&mut self, view_id: ViewId) {
