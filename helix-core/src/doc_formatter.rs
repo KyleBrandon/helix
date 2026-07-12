@@ -24,7 +24,7 @@ use helix_stdx::rope::{RopeGraphemes, RopeSliceExt};
 use crate::graphemes::{Grapheme, GraphemeStr};
 use crate::syntax::Highlight;
 use crate::text_annotations::TextAnnotations;
-use crate::{Position, RopeSlice};
+use crate::{LineEnding, Position, RopeSlice};
 
 #[derive(Debug, Clone, Copy)]
 pub enum GraphemeSource {
@@ -262,13 +262,39 @@ impl<'t> DocumentFormatter<'t> {
         let (grapheme, source) =
             if let Some((grapheme, highlight)) = self.next_inline_annotation_grapheme(char_pos) {
                 (grapheme.into(), GraphemeSource::VirtualText { highlight })
-            } else if let Some(grapheme) = self.graphemes.next() {
-                let codepoints = grapheme.len_chars() as u32;
+            } else if let Some(first) = self.graphemes.next() {
+                let mut grapheme = first;
+                let mut pos = char_pos;
+                let mut codepoints = grapheme.len_chars() as u32;
 
-                let overlay = self.annotations.overlay_at(char_pos);
-                let grapheme = match overlay {
-                    Some((overlay, _)) => overlay.grapheme.as_str().into(),
-                    None => Cow::from(grapheme).into(),
+                let grapheme = loop {
+                    match self.annotations.overlay_at(pos) {
+                        // Zero-width conceal: an overlay with an empty grapheme removes the
+                        // covered grapheme from the visual output entirely. The concealed
+                        // codepoints are swallowed by the next emitted grapheme (its
+                        // `doc_chars` grows), keeping document positions consistent. Line
+                        // endings cannot be concealed — line structure must survive — so an
+                        // empty overlay on one is ignored (the last `_` arm).
+                        Some((overlay, _))
+                            if overlay.grapheme.is_empty()
+                                && LineEnding::from_rope_slice(&grapheme).is_none() =>
+                        {
+                            pos += grapheme.len_chars();
+                            match self.graphemes.next() {
+                                Some(next) => {
+                                    grapheme = next;
+                                    codepoints += grapheme.len_chars() as u32;
+                                }
+                                // The block ends inside a concealed run: render this last
+                                // grapheme raw rather than disturb the EOF bookkeeping.
+                                None => break Cow::from(grapheme).into(),
+                            }
+                        }
+                        Some((overlay, _)) if !overlay.grapheme.is_empty() => {
+                            break overlay.grapheme.as_str().into()
+                        }
+                        _ => break Cow::from(grapheme).into(),
+                    }
                 };
 
                 (grapheme, GraphemeSource::Document { codepoints })

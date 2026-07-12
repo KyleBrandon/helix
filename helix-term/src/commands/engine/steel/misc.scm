@@ -312,8 +312,8 @@
 (provide overlay-text)
 ;;@doc
 ;; Build an overlay decoration: substitute rendering for the single grapheme at `byte` with
-;; `replacement` (a single, non-empty grapheme; empty replacements cannot conceal and are dropped,
-;; since Helix has no zero-width grapheme — substitute a space to blank a marker instead).
+;; `replacement` — a single grapheme, or the empty string to **conceal** (zero width: the covered
+;; grapheme disappears and the rest of the line shifts left). Line endings cannot be concealed.
 ;;
 ;;```scheme
 ;;(overlay-text byte replacement scope) -> Decoration?

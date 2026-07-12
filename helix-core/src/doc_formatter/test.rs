@@ -162,6 +162,38 @@ fn overlay() {
     );
 }
 
+#[test]
+fn conceal() {
+    // Empty overlays remove their graphemes from the visual output entirely; the text
+    // after a concealed run shifts left.
+    assert_eq!(
+        overlay_text(
+            "- [x] done",
+            0,
+            false,
+            &[
+                Overlay::new(0, "X"),
+                Overlay::new(1, ""),
+                Overlay::new(2, ""),
+                Overlay::new(3, ""),
+                Overlay::new(4, ""),
+            ],
+        ),
+        "X done "
+    );
+    // A concealed line ending is not removed: line structure must survive.
+    assert_eq!(
+        overlay_text("ab\ncd", 0, false, &[Overlay::new(2, "")]),
+        "ab \ncd "
+    );
+    // Concealing through the end of the block renders the final grapheme raw instead of
+    // disturbing the EOF bookkeeping.
+    assert_eq!(
+        overlay_text("ab", 0, false, &[Overlay::new(1, "")]),
+        "ab "
+    );
+}
+
 fn annotate_text(text: &str, softwrap: bool, annotations: &[InlineAnnotation]) -> String {
     DocumentFormatter::new_at_prev_checkpoint(
         text.into(),

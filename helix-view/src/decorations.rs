@@ -39,9 +39,10 @@ pub enum PluginDecoration {
     },
     /// Substitute rendering for the single grapheme at `byte`. Maps to `Overlay`. (STEP 3)
     ///
-    /// `replacement` must be a single, **non-empty** grapheme: Helix has no zero-width grapheme
-    /// (`grapheme_width` floors width at 1 and panics on `""`), so an empty replacement cannot
-    /// conceal and is dropped at resolve time. To hide a marker, substitute a space.
+    /// `replacement` is a single grapheme, or the empty string to **conceal**: the document
+    /// formatter removes the covered grapheme from the visual output entirely (zero width),
+    /// shifting the rest of the line left. Line endings cannot be concealed. The cursor line's
+    /// read-time anti-conceal keeps concealed text editable in place.
     Overlay {
         byte: usize,
         replacement: String,
@@ -258,10 +259,7 @@ pub fn resolve_annotations(store: &Store, text: RopeSlice) -> ResolvedAnnotation
                     push_grouped(&mut inline, scope, InlineAnnotation::new(char_idx, t.as_str()));
                 }
                 PluginDecoration::Overlay { byte, replacement, scope } => {
-                    // Empty replacements would panic `grapheme_width`; drop them (see `Overlay`).
-                    if replacement.is_empty() {
-                        continue;
-                    }
+                    // An empty replacement conceals its grapheme (zero width; see `Overlay`).
                     let char_idx = text.byte_to_char((*byte).min(len_bytes));
                     push_grouped(&mut overlays, scope, Overlay::new(char_idx, replacement.as_str()));
                 }
@@ -560,8 +558,8 @@ mod tests {
     }
 
     #[test]
-    fn empty_overlay_replacement_is_dropped() {
-        // A zero-width overlay would panic `grapheme_width` at render — resolve must drop it.
+    fn empty_overlay_replacement_conceals() {
+        // An empty replacement is kept: the document formatter treats it as zero-width conceal.
         let rope = Rope::from_str("## x");
         let text = rope.slice(..);
         let mut store = Store::default();
@@ -575,15 +573,19 @@ mod tests {
                 },
                 PluginDecoration::Overlay {
                     byte: 1,
-                    replacement: "".into(), // dropped
+                    replacement: "".into(), // conceals the second `#`
                     scope: None,
                 },
             ]),
         );
         let resolved = resolve_annotations(&store, text);
         assert_eq!(resolved.overlays.len(), 1);
-        let chars: Vec<usize> = resolved.overlays[0].1.iter().map(|o| o.char_idx).collect();
-        assert_eq!(chars, vec![0], "the empty-replacement overlay is not materialized");
+        let entries: Vec<(usize, &str)> = resolved.overlays[0]
+            .1
+            .iter()
+            .map(|o| (o.char_idx, o.grapheme.as_ref()))
+            .collect();
+        assert_eq!(entries, vec![(0, "H"), (1, "")]);
     }
 
     #[test]
