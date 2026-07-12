@@ -13,9 +13,11 @@
 use std::collections::HashMap;
 use std::ops::{Range, RangeInclusive};
 
+use helix_core::doc_formatter::FormattedGrapheme;
+use helix_core::line_ending::line_end_char_index;
 use helix_core::syntax::OverlayHighlights;
-use helix_core::text_annotations::{InlineAnnotation, Overlay, TextAnnotations};
-use helix_core::RopeSlice;
+use helix_core::text_annotations::{InlineAnnotation, LineAnnotation, Overlay, TextAnnotations};
+use helix_core::{Position, RopeSlice};
 
 use crate::graphics::Style;
 use crate::theme::Theme;
@@ -53,6 +55,26 @@ pub enum PluginDecoration {
         start_byte: usize,
         end_byte: usize,
         scope: String,
+    },
+    /// A whole **virtual line** rendered above or below the document line containing `byte` —
+    /// for horizontal rules, table top/bottom borders, block over/underlines, etc. The line shows
+    /// `text` (styled with `scope`) starting at the left edge of the text area; `fill`, when
+    /// given, is a single grapheme repeated from the end of `text` to the right edge.
+    ///
+    /// Reserved through the [`LineAnnotation`] machinery (the same one inline diagnostics use),
+    /// so vertical motions and screen-coordinate lookups account for it automatically. An `above`
+    /// line on document line 0 has no line to hang below and is dropped; a `below` line on a
+    /// final line without a trailing line break is likewise not rendered (the formatter only
+    /// reserves virtual lines at line-ending graphemes).
+    ///
+    /// There is deliberately **no** cursor-line anti-conceal: virtual lines hide nothing, and
+    /// dropping them on cursor moves would make the document jump vertically.
+    VirtualLine {
+        byte: usize,
+        text: String,
+        scope: Option<String>,
+        fill: Option<String>,
+        above: bool,
     },
 }
 
@@ -244,7 +266,9 @@ pub fn resolve_annotations(store: &Store, text: RopeSlice) -> ResolvedAnnotation
                     push_grouped(&mut overlays, scope, Overlay::new(char_idx, replacement.as_str()));
                 }
                 // Not inline/overlay annotations — read via other paths in EditorView.
-                PluginDecoration::RangeHighlight { .. } | PluginDecoration::LineBackground { .. } => {}
+                PluginDecoration::RangeHighlight { .. }
+                | PluginDecoration::LineBackground { .. }
+                | PluginDecoration::VirtualLine { .. } => {}
             }
         }
     }
@@ -263,6 +287,146 @@ fn push_grouped<T>(groups: &mut Vec<(Option<String>, Vec<T>)>, scope: &Option<St
     match groups.iter_mut().find(|(s, _)| s == scope) {
         Some((_, layer)) => layer.push(item),
         None => groups.push((scope.clone(), vec![item])),
+    }
+}
+
+/// The renderable content of one virtual line (see [`PluginDecoration::VirtualLine`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualLineEntry {
+    pub text: String,
+    pub scope: Option<String>,
+    /// Single grapheme repeated from the end of `text` to the right edge of the text area.
+    pub fill: Option<String>,
+}
+
+/// Virtual lines materialized from a whole [`Store`], grouped under the document line whose
+/// trailing space hosts them: an `above` line of line `L` renders in the space *below* line
+/// `L - 1` (the formatter can only reserve lines at a line ending), after any `below` lines of
+/// `L - 1` — so the visual order is: line, its belows, the next line's aboves, next line.
+///
+/// Each host is keyed by the **char index of its line-ending grapheme** — the anchor at which
+/// both the space reservation ([`VirtualLinesAnnotation`]) and the renderer's decoration hook
+/// fire, which is what keeps them in lockstep: soft-wrapped visual lines pass neither.
+#[derive(Debug, Default)]
+pub struct VirtualLines {
+    /// (line-ending-grapheme char idx, entries), sorted ascending, one per host line.
+    hosts: Vec<(usize, Vec<VirtualLineEntry>)>,
+}
+
+impl VirtualLines {
+    pub fn is_empty(&self) -> bool {
+        self.hosts.is_empty()
+    }
+
+    /// The reservation half: a [`LineAnnotation`] for [`TextAnnotations`], owning just the
+    /// per-anchor line counts. Rebuilt per traversal (it is stateful).
+    pub fn annotation(&self) -> Box<dyn LineAnnotation> {
+        Box::new(VirtualLinesAnnotation {
+            counts: self
+                .hosts
+                .iter()
+                .map(|(anchor, entries)| (*anchor, entries.len()))
+                .collect(),
+            idx: 0,
+            pending: 0,
+        })
+    }
+
+    /// The drawing half's data: `(anchor char idx, entries)` per host line, sorted ascending.
+    pub fn hosts(&self) -> &[(usize, Vec<VirtualLineEntry>)] {
+        &self.hosts
+    }
+}
+
+/// Materialize every namespace's `VirtualLine` decorations. Group order under one host:
+/// `below` lines of the host, then `above` lines of the next line; namespaces in sorted order
+/// within each group (matching [`resolve_annotations`]'s determinism).
+pub fn resolve_virtual_lines(store: &Store, text: RopeSlice) -> VirtualLines {
+    let len_bytes = text.len_bytes();
+    // (host line, group) -> entries; group 0 = belows of host, 1 = aboves of host + 1.
+    let mut grouped: Vec<((usize, u8), Vec<VirtualLineEntry>)> = Vec::new();
+
+    let mut namespaces: Vec<&String> = store.keys().collect();
+    namespaces.sort();
+    for namespace in namespaces {
+        for deco in &store[namespace].decorations {
+            if let PluginDecoration::VirtualLine {
+                byte,
+                text: t,
+                scope,
+                fill,
+                above,
+            } = deco
+            {
+                let line = text.char_to_line(text.byte_to_char((*byte).min(len_bytes)));
+                let key = match (above, line) {
+                    // An `above` on line 0 has no previous line to hang below.
+                    (true, 0) => continue,
+                    (true, _) => (line - 1, 1),
+                    (false, _) => (line, 0),
+                };
+                let entry = VirtualLineEntry {
+                    text: t.clone(),
+                    scope: scope.clone(),
+                    fill: fill.clone(),
+                };
+                match grouped.iter_mut().find(|(k, _)| *k == key) {
+                    Some((_, entries)) => entries.push(entry),
+                    None => grouped.push((key, vec![entry])),
+                }
+            }
+        }
+    }
+
+    grouped.sort_by_key(|((line, group), _)| (*line, *group));
+    let mut hosts: Vec<(usize, Vec<VirtualLineEntry>)> = Vec::new();
+    for ((line, _), entries) in grouped {
+        let anchor = line_end_char_index(&text, line);
+        match hosts.last_mut() {
+            Some((last_anchor, last_entries)) if *last_anchor == anchor => {
+                last_entries.extend(entries)
+            }
+            _ => hosts.push((anchor, entries)),
+        }
+    }
+    VirtualLines { hosts }
+}
+
+/// Reserves the vertical space for [`VirtualLines`] during document formatting. Space is
+/// requested only at a host's line-ending grapheme (`process_anchor` arms it, the next
+/// `insert_virtual_lines` — the end of that same visual line — consumes it), so soft-wrapped
+/// visual lines and a final line without a trailing line break reserve nothing.
+struct VirtualLinesAnnotation {
+    /// (line-ending-grapheme char idx, line count), sorted ascending.
+    counts: Vec<(usize, usize)>,
+    idx: usize,
+    pending: usize,
+}
+
+impl LineAnnotation for VirtualLinesAnnotation {
+    fn reset_pos(&mut self, char_idx: usize) -> usize {
+        self.idx = self.counts.partition_point(|(anchor, _)| *anchor < char_idx);
+        self.pending = 0;
+        self.counts
+            .get(self.idx)
+            .map_or(usize::MAX, |(anchor, _)| *anchor)
+    }
+
+    fn process_anchor(&mut self, _grapheme: &FormattedGrapheme) -> usize {
+        self.pending = self.counts[self.idx].1;
+        self.idx += 1;
+        self.counts
+            .get(self.idx)
+            .map_or(usize::MAX, |(anchor, _)| *anchor)
+    }
+
+    fn insert_virtual_lines(
+        &mut self,
+        _line_end_char_idx: usize,
+        _line_end_visual_pos: Position,
+        _doc_line: usize,
+    ) -> Position {
+        Position::new(std::mem::take(&mut self.pending), 0)
     }
 }
 
@@ -442,6 +606,120 @@ mod tests {
             .map(|o| o.char_idx)
             .collect();
         assert_eq!(kept, vec![0, 4, 8], "no skip line keeps everything");
+    }
+
+    fn vline(byte: usize, text: &str, above: bool) -> PluginDecoration {
+        PluginDecoration::VirtualLine {
+            byte,
+            text: text.to_string(),
+            scope: None,
+            fill: None,
+            above,
+        }
+    }
+
+    fn vline_texts(vl: &VirtualLines) -> Vec<(usize, Vec<&str>)> {
+        vl.hosts()
+            .iter()
+            .map(|(anchor, entries)| {
+                (*anchor, entries.iter().map(|e| e.text.as_str()).collect())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn virtual_lines_group_below_then_above_under_one_host() {
+        // line 0: "aa\n" (newline at char 2), line 1: "bb\n" (newline at char 5).
+        let rope = Rope::from_str("aa\nbb\ncc\n");
+        let text = rope.slice(..);
+        let mut store = Store::default();
+        store.insert(
+            "ns".into(),
+            DecorationSet::new(vec![
+                vline(3, "above-b", true),  // above line 1 -> hosted below line 0
+                vline(0, "below-a", false), // below line 0 -> same host
+                vline(3, "below-b", false), // below line 1
+            ]),
+        );
+        let vl = resolve_virtual_lines(&store, text);
+        // Host line 0 (anchor char 2): its own `below` first, then line 1's `above`.
+        assert_eq!(
+            vline_texts(&vl),
+            vec![(2, vec!["below-a", "above-b"]), (5, vec!["below-b"])]
+        );
+    }
+
+    #[test]
+    fn virtual_line_above_line_zero_is_dropped() {
+        let rope = Rope::from_str("aa\nbb\n");
+        let text = rope.slice(..);
+        let mut store = Store::default();
+        store.insert(
+            "ns".into(),
+            DecorationSet::new(vec![vline(0, "impossible", true)]),
+        );
+        assert!(resolve_virtual_lines(&store, text).is_empty());
+    }
+
+    #[test]
+    fn virtual_line_anchor_is_the_line_ending_grapheme() {
+        // CRLF: the anchor must be the start of the `\r\n` grapheme (char 2, not 3).
+        let rope = Rope::from_str("aa\r\nbb\r\n");
+        let text = rope.slice(..);
+        let mut store = Store::default();
+        store.insert(
+            "ns".into(),
+            DecorationSet::new(vec![vline(0, "x", false)]),
+        );
+        assert_eq!(vline_texts(&resolve_virtual_lines(&store, text)), vec![(2, vec!["x"])]);
+    }
+
+    #[test]
+    fn virtual_line_annotation_reserves_only_at_its_anchor() {
+        use helix_core::doc_formatter::{FormattedGrapheme, GraphemeSource};
+        use helix_core::graphemes::Grapheme;
+
+        let rope = Rope::from_str("aa\nbb\n");
+        let text = rope.slice(..);
+        let mut store = Store::default();
+        store.insert(
+            "ns".into(),
+            DecorationSet::new(vec![vline(0, "one", false), vline(0, "two", false)]),
+        );
+        let vl = resolve_virtual_lines(&store, text);
+        let mut annotation = vl.annotation();
+
+        // Traversal from the top: the next anchor is line 0's newline (char 2).
+        assert_eq!(annotation.reset_pos(0), 2);
+        // A visual line ending before the anchor fires (e.g. soft-wrap) reserves nothing.
+        assert_eq!(
+            annotation
+                .insert_virtual_lines(1, Position::new(0, 0), 0)
+                .row,
+            0
+        );
+        // The anchor grapheme arms the reservation; the end of that visual line consumes it.
+        let newline = FormattedGrapheme {
+            raw: Grapheme::Newline,
+            source: GraphemeSource::Document { codepoints: 1 },
+            visual_pos: Position::new(0, 2),
+            line_idx: 0,
+            char_idx: 2,
+        };
+        assert_eq!(annotation.process_anchor(&newline), usize::MAX);
+        assert_eq!(
+            annotation
+                .insert_virtual_lines(3, Position::new(0, 3), 0)
+                .row,
+            2
+        );
+        // Consumed: later visual lines reserve nothing more.
+        assert_eq!(
+            annotation
+                .insert_virtual_lines(6, Position::new(1, 3), 1)
+                .row,
+            0
+        );
     }
 
     #[test]

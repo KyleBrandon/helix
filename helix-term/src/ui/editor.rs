@@ -122,6 +122,21 @@ impl EditorView {
                 }
             }
 
+            // Plugin-contributed virtual lines (e.g. markdown horizontal rules, table borders).
+            // Space is reserved by the matching LineAnnotation in `view.text_annotations` above;
+            // this decoration draws into it. Must stay ordered before `InlineDiagnostics` below,
+            // mirroring the annotation order, so the reserved space stacks identically.
+            {
+                let virtual_lines = doc.plugin_virtual_lines();
+                if !virtual_lines.is_empty() {
+                    decorations.add_decoration(text_decorations::PluginVirtualLines::new(
+                        virtual_lines,
+                        theme.get("ui.text"),
+                        theme,
+                    ));
+                }
+            }
+
             if is_focused && config.cursorline {
                 decorations.add_decoration(Self::cursorline(doc, view, theme));
             }

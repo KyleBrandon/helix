@@ -157,6 +157,9 @@ pub struct Document {
     /// Char-resolved inline/overlay annotations materialized from `plugin_decorations`.
     /// Rebuilt whenever the store changes; borrowed as-is on cursor moves and theme changes.
     pub(crate) plugin_annotations: crate::decorations::ResolvedAnnotations,
+    /// Virtual lines materialized from `plugin_decorations`, grouped per host line. Read by
+    /// `View::text_annotations` (space reservation) and `EditorView` (drawing).
+    pub(crate) plugin_virtual_lines: crate::decorations::VirtualLines,
     /// LSP document highlights for each view, stored as char ranges.
     pub(crate) document_highlights: HashMap<ViewId, DocumentHighlights>,
     /// LSP code action hints for each view.
@@ -779,6 +782,7 @@ impl Document {
             jump_labels: HashMap::new(),
             plugin_decorations: crate::decorations::Store::default(),
             plugin_annotations: crate::decorations::ResolvedAnnotations::default(),
+            plugin_virtual_lines: crate::decorations::VirtualLines::default(),
             document_highlights: HashMap::new(),
             code_action_hints: HashSet::new(),
             color_swatches: None,
@@ -2474,11 +2478,20 @@ impl Document {
         &self.plugin_annotations
     }
 
+    /// Materialized virtual lines: space is reserved by `View::text_annotations`, content drawn
+    /// by `EditorView`.
+    pub fn plugin_virtual_lines(&self) -> &crate::decorations::VirtualLines {
+        &self.plugin_virtual_lines
+    }
+
     /// Re-materialize `plugin_annotations` (byte->char) from the current store and rope. Called
     /// whenever the store changes; cursor moves and theme changes reuse the cache untouched.
     fn refresh_plugin_annotations(&mut self) {
+        let text = self.text.slice(..);
         self.plugin_annotations =
-            crate::decorations::resolve_annotations(&self.plugin_decorations, self.text.slice(..));
+            crate::decorations::resolve_annotations(&self.plugin_decorations, text);
+        self.plugin_virtual_lines =
+            crate::decorations::resolve_virtual_lines(&self.plugin_decorations, text);
     }
 
     pub fn remove_jump_labels(&mut self, view_id: ViewId) {

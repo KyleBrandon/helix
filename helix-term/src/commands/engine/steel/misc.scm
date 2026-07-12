@@ -331,6 +331,30 @@
 ;;```
 (define line-background helix.line-background)
 
+(provide line-above)
+;;@doc
+;; Build a virtual line rendered **above** the document line containing `byte` — for horizontal
+;; rules, table top borders, block overlines, etc. The line shows `text` (styled with `scope`,
+;; or #f for the default text style) from the left edge of the text area; `fill`, when not #f,
+;; is a single grapheme repeated from the end of `text` to the right edge. A line above document
+;; line 0 cannot be rendered (virtual lines hang below the previous line) and is dropped.
+;;
+;;```scheme
+;;(line-above byte text scope fill) -> Decoration?
+;;```
+(define line-above helix.line-above)
+
+(provide line-below)
+;;@doc
+;; Build a virtual line rendered **below** the document line containing `byte` — for table bottom
+;; borders, block underlines, etc. Same fields as `line-above`. A line below a final line that has
+;; no trailing line break is not rendered.
+;;
+;;```scheme
+;;(line-below byte text scope fill) -> Decoration?
+;;```
+(define line-below helix.line-below)
+
 (provide set-decorations!)
 ;;@doc
 ;; Replace the decorations for `namespace` on `doc-id` with `decorations` (a list built

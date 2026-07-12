@@ -7,8 +7,10 @@ use helix_view::editor::CursorCache;
 use crate::ui::document::{LinePos, TextRenderer};
 
 pub use diagnostics::InlineDiagnostics;
+pub use virtual_lines::PluginVirtualLines;
 
 mod diagnostics;
+mod virtual_lines;
 
 /// Decorations are the primary mechanism for extending the text rendering.
 ///

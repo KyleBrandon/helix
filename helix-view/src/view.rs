@@ -521,6 +521,14 @@ impl View {
                 .add_to(&mut text_annotations, text, theme, skip_line);
         }
 
+        // Plugin virtual lines: reserve their vertical space. Must stay ordered before the
+        // inline-diagnostics annotation below, mirroring the decoration order in `EditorView`,
+        // so both agree on how the reserved space below a line stacks.
+        let virtual_lines = doc.plugin_virtual_lines();
+        if !virtual_lines.is_empty() {
+            text_annotations.add_line_annotation(virtual_lines.annotation());
+        }
+
         let width = self.inner_width(doc);
         let enable_cursor_line = self
             .diagnostics_handler
