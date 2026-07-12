@@ -1525,6 +1525,22 @@ fn goto_file_impl(cx: &mut Context, action: Action) {
         if path.is_dir() {
             let picker = ui::file_picker(cx.editor, path.into());
             cx.push_layer(Box::new(overlaid(picker)));
+        } else if path_is_binary(path) {
+            // Binary files (images, PDFs, …) can't be shown in a text editor, so hand them to the
+            // system handler — mirroring how `open_url` externalizes binary `file:` URLs. Without
+            // this, the local-path fallback routes every path to `editor.open`, so e.g. `gf` on a
+            // linked image opens it as a garbage buffer instead of in the OS viewer.
+            match std::fs::canonicalize(path)
+                .ok()
+                .and_then(|abs| Url::from_file_path(abs).ok())
+            {
+                Some(url) => cx.jobs.callback(crate::open_external_url_callback(url)),
+                None => {
+                    if let Err(e) = cx.editor.open(path, action) {
+                        cx.editor.set_error(format!("Open file failed: {:?}", e));
+                    }
+                }
+            }
         } else if let Err(e) = cx.editor.open(path, action) {
             cx.editor.set_error(format!("Open file failed: {:?}", e));
         }
@@ -1594,14 +1610,20 @@ fn should_open_url_externally(url: &Url) -> bool {
         return true;
     }
 
-    let is_binary = std::fs::File::open(url.path()).and_then(|file| {
-        // Read up to 1kb to detect the content type
-        let mut read_buffer = Vec::new();
-        let n = file.take(1024).read_to_end(&mut read_buffer)?;
-        Ok(crate::is_binary(&read_buffer[..n]))
-    });
+    path_is_binary(Path::new(url.path()))
+}
 
-    matches!(is_binary, Ok(true))
+/// Returns whether `path` looks like a binary (non-textual) file: reads up to 1kb and sniffs for
+/// NUL bytes / known magic numbers. A path that can't be opened is treated as non-binary.
+fn path_is_binary(path: &Path) -> bool {
+    std::fs::File::open(path)
+        .and_then(|file| {
+            // Read up to 1kb to detect the content type
+            let mut read_buffer = Vec::new();
+            let n = file.take(1024).read_to_end(&mut read_buffer)?;
+            Ok(crate::is_binary(&read_buffer[..n]))
+        })
+        .unwrap_or(false)
 }
 
 fn extend_word_impl<F>(cx: &mut Context, extend_fn: F)
