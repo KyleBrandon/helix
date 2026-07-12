@@ -1,7 +1,13 @@
 #[cfg(feature = "steel")]
 pub mod steel_implementations {
 
-    use std::{borrow::Cow, collections::BTreeMap, ffi::c_void, ptr::NonNull, sync::Arc};
+    use std::{
+        borrow::Cow,
+        collections::{BTreeMap, HashSet},
+        ffi::c_void,
+        ptr::NonNull,
+        sync::Arc,
+    };
 
     use regex_cursor::regex_automata::util::syntax::Config;
 
@@ -191,18 +197,27 @@ pub mod steel_implementations {
         ) -> Result<TreeSitterMatch, SteelErr> {
             let mut query_map = BTreeMap::new();
 
-            // iterate and collect all of the layers contained within the given ranged
+            // Collect the query (if any) for every layer's language within the given range.
+            // Layers whose language has no query still get their injections walked: a
+            // query-less layer can host one we care about (e.g. a loader providing only a
+            // "markdown.inline" query must still be reachable through "markdown").
             let mut stack = vec![syn.root_layer()];
+            let mut seen = HashSet::new();
 
             while let Some(layer) = stack.pop() {
+                if !seen.insert(layer) {
+                    continue;
+                }
                 let layer_data = syn.layer(layer);
                 let lang = layer_data.language;
                 let lang_str = &loader.language(lang).config().language_id;
                 match query_loader.load(lang_str) {
-                    Ok(Some(loaded)) => query_map.insert(lang, loaded),
-                    Ok(None) => continue,
+                    Ok(Some(loaded)) => {
+                        query_map.insert(lang, loaded);
+                    }
+                    Ok(None) => {}
                     Err(e) => return Err(e),
-                };
+                }
 
                 for inj in layer_data.injections_at_byte_idx(lower) {
                     if inj.range.start >= upper {
@@ -216,11 +231,27 @@ pub mod steel_implementations {
             let mut layers: Vec<(Layer, TreeSitterTree)> = vec![];
             let load = |lang| query_map.get(&lang).map(|q| q.get_inner().as_ref());
 
+            // Track each match's source layer through the injection enter/exit events: the
+            // iterator only emits matches for the innermost active injection. The layer must
+            // NOT be re-derived from the match node's byte range — `layer_for_byte_range`
+            // treats its end as inclusive while node ranges are end-exclusive, so a node
+            // reaching the end of its injection resolves to the outer layer, whose query then
+            // mislabels the capture (or panics on a capture index it doesn't have).
+            let mut layer_stack: Vec<Layer> = vec![syn.root_layer()];
+
             for event in syn.query_iter::<_, (), _>(source, load, lower..upper) {
-                let QueryIterEvent::Match(m) = event else {
-                    continue;
+                let m = match event {
+                    QueryIterEvent::EnterInjection(inj) => {
+                        layer_stack.push(inj.layer);
+                        continue;
+                    }
+                    QueryIterEvent::ExitInjection { .. } => {
+                        layer_stack.pop();
+                        continue;
+                    }
+                    QueryIterEvent::Match(m) => m,
                 };
-                let layer = syn.layer_for_byte_range(m.node.start_byte(), m.node.end_byte());
+                let layer = *layer_stack.last().expect("the root layer is never exited");
                 let lang = syn.layer(layer).language;
 
                 let tree = match layers.iter().position(|(l, _)| l == &layer) {
@@ -234,20 +265,16 @@ pub mod steel_implementations {
                     }
                 };
 
-                let capture_name = query_map
-                    .get(&lang)
-                    .unwrap()
-                    .get_inner()
-                    .capture_name(m.capture)
-                    .to_string();
-
-                if captures.contains_key(&capture_name) {
-                    captures
-                        .entry(capture_name)
-                        .and_modify(|e| e.push(TreeSitterNode::new(m.node, tree)));
+                // Matches can only come from layers whose language produced a query above.
+                let Some(query) = query_map.get(&lang) else {
                     continue;
-                }
-                captures.insert(capture_name, vec![TreeSitterNode::new(m.node, tree)]);
+                };
+                let capture_name = query.get_inner().capture_name(m.capture).to_string();
+
+                captures
+                    .entry(capture_name)
+                    .or_default()
+                    .push(TreeSitterNode::new(m.node, tree));
             }
             Ok(TreeSitterMatch { captures })
         }
