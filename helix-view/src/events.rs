@@ -21,6 +21,11 @@ events! {
         doc: Document
     }
     SelectionDidChange<'a> { doc: &'a mut Document, view: ViewId }
+    // Emitted when a view's text-area width changes (terminal resize, split open/close,
+    // gutter-width growth). Lets plugins recompute viewport-dependent decorations such as
+    // markdown table wrapping. The renderer debounces this via a per-view width cache, so it
+    // fires only on an actual change, not every frame.
+    ViewWidthDidChange { view: ViewId }
     DiagnosticsDidChange<'a> { editor: &'a mut Editor, doc: DocumentId }
     // called **after** a document loses focus (but not when its closed)
     DocumentFocusLost<'a> { editor: &'a mut Editor, doc: DocumentId }

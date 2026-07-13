@@ -134,6 +134,19 @@
 ;;
 (define editor-focus helix.editor-focus)
 
+(provide editor-visible-width)
+;;@doc
+;;
+;;Width in columns of the focused view's text area (excluding gutters). Wrap
+;;viewport-dependent content (e.g. markdown tables) to this. Pair with the
+;;`view-width-changed` hook to recompute when it changes.
+;;
+;;```scheme
+;;(editor-visible-width) -> int?
+;;```
+;;
+(define editor-visible-width helix.editor-visible-width)
+
 (provide editor-mode)
 ;;@doc
 ;;

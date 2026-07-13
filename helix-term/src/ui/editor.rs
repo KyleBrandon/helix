@@ -31,7 +31,7 @@ use helix_view::{
     keyboard::{KeyCode, KeyModifiers},
     Document, DocumentId, Editor, Theme, View, ViewId,
 };
-use std::{mem::take, num::NonZeroUsize, ops, path::PathBuf, rc::Rc};
+use std::{collections::HashMap, mem::take, num::NonZeroUsize, ops, path::PathBuf, rc::Rc};
 
 use tui::{buffer::Buffer as Surface, text::Span};
 
@@ -44,6 +44,10 @@ pub struct EditorView {
     spinners: ProgressSpinners,
     /// Tracks if the terminal window is focused by reaction to terminal focus events
     terminal_focused: bool,
+    /// Last observed text-area width per view, used to emit `ViewWidthDidChange` only when a
+    /// view's width actually changes (rather than every frame) so plugins can recompute
+    /// viewport-dependent decorations (e.g. markdown table wrapping).
+    view_widths: HashMap<ViewId, u16>,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +71,7 @@ impl EditorView {
             completion: None,
             spinners: ProgressSpinners::default(),
             terminal_focused: true,
+            view_widths: HashMap::new(),
         }
     }
 
@@ -1737,14 +1742,31 @@ impl Component for EditorView {
                 .collect()
         };
         for (view_id, is_focused) in views {
-            self.render_view(
-                cx.editor.tree.get(view_id).doc,
-                view_id,
-                area,
-                surface,
-                is_focused,
-                cx,
-            );
+            let doc_id = cx.editor.tree.get(view_id).doc;
+
+            // Notify plugins when this view's text-area width changes (terminal resize, split
+            // open/close, gutter growth all surface here as a changed `inner_width`). Guarded by
+            // a per-view cache so the event fires once per distinct width, not every frame. The
+            // first sighting is skipped because `document-opened` already drives the initial
+            // compute; emitting here too would just duplicate it.
+            {
+                let width = {
+                    let view = cx.editor.tree.get(view_id);
+                    let doc = cx.editor.document(doc_id).unwrap();
+                    view.inner_width(doc)
+                };
+                if self.view_widths.get(&view_id) != Some(&width) {
+                    let first_sight = !self.view_widths.contains_key(&view_id);
+                    self.view_widths.insert(view_id, width);
+                    if !first_sight {
+                        helix_event::dispatch(helix_view::events::ViewWidthDidChange {
+                            view: view_id,
+                        });
+                    }
+                }
+            }
+
+            self.render_view(doc_id, view_id, area, surface, is_focused, cx);
         }
 
         if config.auto_info {

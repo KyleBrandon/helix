@@ -34,7 +34,7 @@ use helix_view::{
     },
     events::{
         DocumentDidChange, DocumentDidClose, DocumentDidOpen, DocumentFocusLost, DocumentSaved,
-        SelectionDidChange,
+        SelectionDidChange, ViewWidthDidChange,
     },
     extension::{document_id_to_usize, steel_implementations::CustomStatusElement},
     graphics::CursorKind,
@@ -1436,6 +1436,7 @@ fn load_editor_api(engine: &mut Engine, generate_sources: bool) {
 
     module
         .register_fn_with_ctx(CTX, "editor-focus", cx_current_focus)
+        .register_fn_with_ctx(CTX, "editor-visible-width", current_view_width)
         .register_fn_with_ctx(CTX, "editor-mode", cx_get_mode)
         .register_fn_with_ctx(CTX, "cx->themes", get_themes)
         .register_fn_with_ctx(CTX, "editor-count", |cx: &mut Context| {
@@ -3385,6 +3386,7 @@ fn register_hook(event_kind: String, callback_fn: SteelVal) -> steel::UnRecovera
         "terminal-focus-lost" => register_terminal_focus_lost(generation, rooted),
         "document-focus-lost" => register_document_focus_lost(generation, rooted),
         "selection-did-change" => register_selection_did_change(generation, rooted),
+        "view-width-changed" => register_view_width_changed(generation, rooted),
         "document-opened" => register_document_opened(generation, rooted),
         "document-saved" => register_document_saved(generation, rooted),
         "document-changed" => register_document_changed(generation, rooted),
@@ -3529,6 +3531,22 @@ fn register_selection_did_change(
     // is probably the most helpful so that way we can look the document up
     // and act accordingly?
     register_hook!(move |event: &mut SelectionDidChange<'_>| {
+        let cloned_func = rooted.value().clone();
+        let view_id = event.view;
+        let callback =
+            construct_callback(generation, cloned_func, [view_id.into_steelval().unwrap()]);
+        job::dispatch_blocking_jobs(callback);
+
+        Ok(())
+    });
+    Ok(SteelVal::Void).into()
+}
+
+fn register_view_width_changed(
+    generation: usize,
+    rooted: RootedSteelVal,
+) -> steel::UnRecoverableResult {
+    register_hook!(move |event: &mut ViewWidthDidChange| {
         let cloned_func = rooted.value().clone();
         let view_id = event.view;
         let callback =
@@ -4809,6 +4827,14 @@ fn set_buffer_uri(cx: &mut Context, uri: SteelString) -> anyhow::Result<()> {
 
 fn cx_current_focus(cx: &mut Context) -> helix_view::ViewId {
     cx.editor.tree.focus
+}
+
+/// Width in columns of the focused view's text area (the inner area, excluding gutters). This is
+/// the width plugins should wrap viewport-dependent content (e.g. markdown tables) to. Pair with
+/// the `view-width-changed` hook to recompute when it changes.
+fn current_view_width(cx: &mut Context) -> usize {
+    let (view, doc) = current_ref!(cx.editor);
+    view.inner_width(doc) as usize
 }
 
 fn cx_get_document_id(cx: &mut Context, view_id: helix_view::ViewId) -> DocumentId {
