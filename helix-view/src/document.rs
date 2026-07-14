@@ -1620,6 +1620,16 @@ impl Document {
             apply_inlay_hint_changes(padding_after_inlay_hints);
         }
 
+        // Same story as the inlay hints above: the plugin decoration cache holds char indices
+        // resolved against the pre-transaction rope, and the plugin's recompute only arrives on a
+        // later tick (its `DocumentDidChange` hook is a dispatched job), so renders in between read
+        // this. Unmapped, a shrinking edit leaves indices past the end of the rope and the read
+        // path panics in `char_to_line`. The store itself is byte-indexed and left alone — it is
+        // replaced wholesale by the recompute.
+        self.plugin_annotations.update_positions(changes);
+        self.plugin_virtual_lines
+            .update_positions(changes, self.text.slice(..));
+
         for highlights in self.document_highlights.values_mut() {
             let text_len = self.text.len_chars();
             let mut updated = Vec::with_capacity(highlights.ranges.len());
@@ -2610,6 +2620,42 @@ mod test {
     use arc_swap::ArcSwap;
 
     use super::*;
+
+    // A decoration anchored past the end of the *edited* text must not panic the read path: the
+    // Steel recompute is dispatched as a job, so a render can land between the edit and it.
+    #[test]
+    fn plugin_annotations_survive_a_shrinking_edit() {
+        use crate::decorations::{DecorationSet, PluginDecoration};
+
+        // 100 bytes/chars; the decoration sits at byte 73, well past the post-edit length.
+        let text = Rope::from("x".repeat(100).as_str());
+        let mut doc = Document::from(
+            text,
+            None,
+            Arc::new(ArcSwap::new(Arc::new(Config::default()))),
+            Arc::new(ArcSwap::from_pointee(syntax::Loader::default())),
+        );
+        let view = ViewId::default();
+        doc.set_selection(view, Selection::single(0, 0));
+        doc.set_plugin_decorations(
+            "markdown-render".into(),
+            DecorationSet::new(vec![PluginDecoration::Overlay {
+                byte: 73,
+                replacement: "•".to_string(),
+                scope: None,
+            }]),
+        );
+
+        // Delete down to 48 chars, as `dd`/undo/select-all-delete would.
+        let transaction = Transaction::change(doc.text(), vec![(48, 100, None)].into_iter());
+        doc.apply(&transaction, view);
+        assert_eq!(doc.text().len_chars(), 48);
+
+        // The read path (`View::text_annotations`) filters the cache against the *current* rope.
+        let mut annotations = helix_core::text_annotations::TextAnnotations::default();
+        doc.plugin_annotations()
+            .add_to(&mut annotations, doc.text().slice(..), None, Some(0));
+    }
 
     #[test]
     fn changeset_to_changes_ignore_line_endings() {

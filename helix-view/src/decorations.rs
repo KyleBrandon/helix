@@ -6,9 +6,14 @@
 //! `helix-term/.../engine/steel/mod.rs`.
 //!
 //! Boundary convention: decorations carry **byte** offsets (what tree-sitter natively emits).
-//! Byte->char conversion happens here, at read time, against the live rope — so no rope
-//! conversion primitive is needed on the plugin side, and offsets are always interpreted
-//! against current text (the store is recomputed on every content change).
+//! Byte->char conversion happens here, against the rope as it is when the store is set — so no
+//! rope conversion primitive is needed on the plugin side.
+//!
+//! That resolution is a *cache*, and a plugin's recompute is asynchronous (the Steel hook for
+//! `DocumentDidChange` is a dispatched job), so the rope can move ahead of it: renders do land
+//! between an edit and the store that answers it. The cache is therefore remapped through each
+//! transaction — see [`ResolvedAnnotations::update_positions`] — exactly as `Document::apply_impl`
+//! already does for diagnostics, inlay hints, and document highlights.
 
 use std::collections::HashMap;
 use std::ops::{Range, RangeInclusive};
@@ -17,7 +22,7 @@ use helix_core::doc_formatter::FormattedGrapheme;
 use helix_core::line_ending::line_end_char_index;
 use helix_core::syntax::OverlayHighlights;
 use helix_core::text_annotations::{InlineAnnotation, LineAnnotation, Overlay, TextAnnotations};
-use helix_core::{Position, RopeSlice};
+use helix_core::{Assoc, ChangeSet, Position, RopeSlice};
 
 use crate::graphics::Style;
 use crate::theme::Theme;
@@ -239,6 +244,21 @@ impl ResolvedAnnotations {
             }
         }
     }
+
+    /// Remap every resolved char index through `changes`, so the cache keeps pointing at the text
+    /// it was resolved against once that text moves. Called for every transaction; the plugin's
+    /// own recompute replaces these wholesale a moment later (see the module docs).
+    ///
+    /// `Assoc::After` keeps an annotation with the grapheme it decorates when text is inserted at
+    /// its index, matching the inlay-hint remap.
+    pub fn update_positions(&mut self, changes: &ChangeSet) {
+        for (_, layer) in self.inline.iter_mut() {
+            changes.update_positions(layer.iter_mut().map(|a| (&mut a.char_idx, Assoc::After)));
+        }
+        for (_, layer) in self.overlays.iter_mut() {
+            changes.update_positions(layer.iter_mut().map(|o| (&mut o.char_idx, Assoc::After)));
+        }
+    }
 }
 
 /// Materialize the inline-text + overlay decorations of every namespace in `store` into
@@ -333,6 +353,37 @@ impl VirtualLines {
     /// The drawing half's data: `(anchor char idx, entries)` per host line, sorted ascending.
     pub fn hosts(&self) -> &[(usize, Vec<VirtualLineEntry>)] {
         &self.hosts
+    }
+
+    /// Remap every host anchor onto `text` (already advanced by `changes`), the virtual-line half
+    /// of [`ResolvedAnnotations::update_positions`] — keeping reservation and drawing (which both
+    /// read these anchors) on the same text as each other and as the rope.
+    ///
+    /// Mapping a position through the changeset is not enough on its own: an anchor whose line
+    /// ending was itself deleted maps to the deletion point, mid-line, and a host is by definition
+    /// keyed by *its line's* ending grapheme. So each mapped anchor is re-snapped to the line
+    /// ending it now falls on, which restores the invariant and collapses hosts whose lines have
+    /// merged.
+    pub fn update_positions(&mut self, changes: &ChangeSet, text: RopeSlice) {
+        changes.update_positions(
+            self.hosts
+                .iter_mut()
+                .map(|(anchor, _)| (&mut *anchor, Assoc::After)),
+        );
+        for (anchor, _) in self.hosts.iter_mut() {
+            *anchor = line_end_char_index(&text, text.char_to_line(*anchor));
+        }
+        // Snapping is monotonic, so the list stays sorted — but hosts whose lines merged now share
+        // an anchor. `VirtualLinesAnnotation` fires once per anchor, so merge them to preserve its
+        // one-entry-per-anchor invariant.
+        self.hosts.dedup_by(|(anchor, entries), (kept, kept_entries)| {
+            if anchor == kept {
+                kept_entries.append(entries);
+                true
+            } else {
+                false
+            }
+        });
     }
 }
 
@@ -432,6 +483,12 @@ impl LineAnnotation for VirtualLinesAnnotation {
 /// `skip_line`, for read-time anti-conceal. Because the layer is sorted and `char_to_line` is
 /// monotonic, the skip-line entries form one contiguous middle run, found by two binary searches.
 /// Empty slices are returned as-is; the `TextAnnotations` adders ignore them.
+///
+/// Indices are clamped to the rope: `update_positions` should already keep them in bounds, but
+/// this runs on every frame of every render, and `char_to_line` *panics* out of bounds — a
+/// belt-and-braces clamp costs one comparison and downgrades any future desync (a store resolved
+/// against a rope that has since moved) from a crash mid-edit to a stale decoration. An index past
+/// the end simply never matches a grapheme during formatting, so it renders nothing.
 fn split_skipping_line<'a, T>(
     layer: &'a [T],
     char_idx_of: impl Fn(&T) -> usize,
@@ -441,8 +498,10 @@ fn split_skipping_line<'a, T>(
     match skip_line {
         None => [layer, &[]],
         Some(line) => {
-            let lo = layer.partition_point(|a| text.char_to_line(char_idx_of(a)) < line);
-            let hi = layer.partition_point(|a| text.char_to_line(char_idx_of(a)) <= line);
+            let len_chars = text.len_chars();
+            let line_of = |a: &T| text.char_to_line(char_idx_of(a).min(len_chars));
+            let lo = layer.partition_point(|a| line_of(a) < line);
+            let hi = layer.partition_point(|a| line_of(a) <= line);
             [&layer[..lo], &layer[hi..]]
         }
     }
@@ -451,7 +510,7 @@ fn split_skipping_line<'a, T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use helix_core::Rope;
+    use helix_core::{Rope, Transaction};
 
     fn rh(start_byte: usize, end_byte: usize, scope: &str) -> PluginDecoration {
         PluginDecoration::RangeHighlight {
@@ -608,6 +667,90 @@ mod tests {
             .map(|o| o.char_idx)
             .collect();
         assert_eq!(kept, vec![0, 4, 8], "no skip line keeps everything");
+    }
+
+    fn ov(byte: usize) -> PluginDecoration {
+        PluginDecoration::Overlay {
+            byte,
+            replacement: "•".to_string(),
+            scope: None,
+        }
+    }
+
+    fn overlay_indices(anns: &ResolvedAnnotations) -> Vec<usize> {
+        anns.overlays
+            .iter()
+            .flat_map(|(_, layer)| layer.iter().map(|o| o.char_idx))
+            .collect()
+    }
+
+    /// The resolved cache is read by renders that land before the plugin's (async) recompute, so
+    /// it has to ride each transaction the way inlay hints do.
+    #[test]
+    fn update_positions_tracks_edits_before_the_annotation() {
+        let rope = Rope::from_str("aaaa\nbbbb\ncccc\n");
+        let mut store = Store::default();
+        store.insert("ns".into(), DecorationSet::new(vec![ov(0), ov(5), ov(10)]));
+        let mut anns = resolve_annotations(&store, rope.slice(..));
+        assert_eq!(overlay_indices(&anns), vec![0, 5, 10]);
+
+        // Insert 2 chars at the start of line 1: annotations at/after it shift right, the one
+        // before it stays put.
+        let t = Transaction::change(&rope, vec![(5, 5, Some("xy".into()))].into_iter());
+        anns.update_positions(t.changes());
+        assert_eq!(overlay_indices(&anns), vec![0, 7, 12]);
+    }
+
+    #[test]
+    fn update_positions_collapses_annotations_in_deleted_text() {
+        let rope = Rope::from_str("aaaa\nbbbb\ncccc\n");
+        let mut store = Store::default();
+        store.insert("ns".into(), DecorationSet::new(vec![ov(0), ov(7), ov(10)]));
+        let mut anns = resolve_annotations(&store, rope.slice(..));
+
+        // Delete chars 5..10 (line 1 + its newline). The annotation inside the deletion collapses
+        // onto the deletion point; the later one is pulled back by the 5 removed chars.
+        let t = Transaction::change(&rope, vec![(5, 10, None)].into_iter());
+        anns.update_positions(t.changes());
+        assert_eq!(overlay_indices(&anns), vec![0, 5, 5]);
+        // Every index is now in bounds of the shortened rope — the panic this guards against.
+        assert!(overlay_indices(&anns).iter().all(|i| *i <= 10));
+    }
+
+    /// Belt-and-braces: even a cache that never saw the transaction must not take the editor down.
+    #[test]
+    fn read_path_does_not_panic_on_indices_past_the_end() {
+        let rope = Rope::from_str("aaaa\nbbbb\ncccc\n");
+        let mut store = Store::default();
+        store.insert("ns".into(), DecorationSet::new(vec![ov(0), ov(10)]));
+        let anns = resolve_annotations(&store, rope.slice(..));
+
+        let shrunk = Rope::from_str("aa\n");
+        let mut annotations = TextAnnotations::default();
+        anns.add_to(&mut annotations, shrunk.slice(..), None, Some(0));
+    }
+
+    #[test]
+    fn virtual_line_anchors_merge_when_their_line_break_is_deleted() {
+        let rope = Rope::from_str("aa\nbb\ncc\n");
+        let mut store = Store::default();
+        store.insert(
+            "ns".into(),
+            DecorationSet::new(vec![vline(0, "below-a", false), vline(3, "below-b", false)]),
+        );
+        let mut vl = resolve_virtual_lines(&store, rope.slice(..));
+        assert_eq!(
+            vline_texts(&vl),
+            vec![(2, vec!["below-a"]), (5, vec!["below-b"])]
+        );
+
+        // Delete the newline at char 2, joining lines 0 and 1 into "aabb\n" (ending at char 4).
+        // Line 0's anchor was that newline: it must re-snap to the merged line's ending rather
+        // than sit mid-line, and both hosts must merge — the reservation fires once per anchor.
+        let rope = Rope::from_str("aabb\ncc\n");
+        let t = Transaction::change(&Rope::from_str("aa\nbb\ncc\n"), vec![(2, 3, None)].into_iter());
+        vl.update_positions(t.changes(), rope.slice(..));
+        assert_eq!(vline_texts(&vl), vec![(4, vec!["below-a", "below-b"])]);
     }
 
     fn vline(byte: usize, text: &str, above: bool) -> PluginDecoration {
