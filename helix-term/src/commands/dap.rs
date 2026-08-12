@@ -6,7 +6,10 @@ use crate::{
 };
 use dap::{StackFrame, Thread, ThreadStates};
 use helix_core::syntax::config::{DebugConfigCompletion, DebugTemplate};
-use helix_dap::{self as dap, requests::TerminateArguments};
+use helix_dap::{
+    self as dap,
+    requests::{DisconnectArguments, TerminateArguments},
+};
 use helix_lsp::block_on;
 use helix_view::editor::Breakpoint;
 
@@ -595,6 +598,101 @@ pub fn dap_variables(cx: &mut Context) {
     cx.replace_or_push_layer("dap-variables", popup);
 }
 
+/// The expression to evaluate for `dap_evaluate`: an explicit selection when there
+/// is one, otherwise the word under the cursor. A bare cursor is a one-character
+/// selection, so "did the user select something" has to mean "more than one char"
+/// rather than "non-empty" - without that, invoking this with the cursor resting on
+/// a variable would ask the adapter to evaluate a single letter.
+fn evaluate_target(cx: &mut Context) -> Option<String> {
+    use helix_core::textobject::{textobject_word, TextObject};
+
+    let (view, doc) = current_ref!(cx.editor);
+    let text = doc.text().slice(..);
+    let range = doc.selection(view.id).primary();
+
+    let range = if range.len() > 1 {
+        range
+    } else {
+        textobject_word(text, range, TextObject::Inside, 1, false)
+    };
+
+    let expression = range.fragment(text).trim().to_owned();
+    (!expression.is_empty()).then_some(expression)
+}
+
+/// Evaluate the selection - or the word under the cursor - in the current stack
+/// frame and show the result in a popup. Unlike `:debug-eval`, which squashes its
+/// output onto the status line, the popup keeps multi-line values readable and
+/// scrolls (`C-d` / `C-u`) when a value is taller than the screen.
+pub fn dap_evaluate(cx: &mut Context) {
+    let Some(expression) = evaluate_target(cx) else {
+        cx.editor
+            .set_error("Nothing to evaluate: put the cursor on a variable or select an expression.");
+        return;
+    };
+
+    let debugger = debugger!(cx.editor);
+
+    if debugger.thread_id.is_none() {
+        cx.editor
+            .set_status("Cannot evaluate while target is running.");
+        return;
+    }
+
+    // Evaluating without a frame is legal DAP but resolves in the global scope, where
+    // a local name simply is not defined - so an unframed eval of `self` reads as
+    // "no such variable" rather than "the debuggee is not stopped anywhere".
+    let frame_id = match (debugger.thread_id, debugger.active_frame) {
+        (Some(thread_id), Some(frame)) => debugger
+            .stack_frames
+            .get(&thread_id)
+            .and_then(|frames| frames.get(frame))
+            .map(|frame| frame.id),
+        _ => None,
+    };
+
+    if frame_id.is_none() {
+        cx.editor
+            .set_error("Cannot find current stack frame to evaluate in.");
+        return;
+    }
+
+    let response = match block_on(debugger.eval(expression.clone(), frame_id)) {
+        Ok(response) => response,
+        Err(e) => {
+            // Adapter errors here are ordinary and expected - a typo'd name, a field on
+            // a type lldb has no formatter for - so report the text and stay put.
+            cx.editor.set_error(format!("{}: {}", expression, e));
+            return;
+        }
+    };
+
+    let theme = &cx.editor.theme;
+    let name_style = theme.get("ui.text.focus");
+    let type_style = theme.get("ui.text");
+
+    let mut header = vec![tui::text::Span::styled(expression, name_style)];
+    if let Some(ty) = response.ty {
+        header.push(tui::text::Span::raw(": "));
+        header.push(tui::text::Span::styled(ty, type_style));
+    }
+
+    // The result is split rather than pushed onto the header because lldb renders an
+    // aggregate over several lines; a Spans is a single line, so an unsplit value would
+    // be measured as one very long line and wrap unpredictably in the popup.
+    let mut lines = vec![Spans::from(header)];
+    lines.extend(
+        response
+            .result
+            .lines()
+            .map(|line| Spans::from(tui::text::Span::styled(line.to_owned(), name_style))),
+    );
+
+    let contents = Text::from(tui::text::Text::from(lines));
+    let popup = Popup::new("dap-evaluate", contents);
+    cx.replace_or_push_layer("dap-evaluate", popup);
+}
+
 pub fn dap_terminate(cx: &mut Context) {
     cx.editor.set_status("Terminating debug session...");
     let debugger = debugger!(cx.editor);
@@ -614,7 +712,40 @@ pub fn dap_terminate(cx: &mut Context) {
             editor.debug_adapters.unset_active_client();
         });
     } else {
-        cx.editor.debug_adapters.unset_active_client();
+        // No `terminate` support (lldb-dap, among others): fall back to `disconnect`.
+        // Dropping our own reference without telling the adapter would leave it running
+        // and still attached, with our breakpoints installed -- a later hit then stops
+        // the debuggee with nothing left to drive it, which wedges a debugged server.
+        //
+        // `terminate_debuggee: None` leaves the choice to the adapter, whose spec default
+        // is to detach for an attach session and kill for a launch session. That is what
+        // we want in both cases; hardcoding it either way is wrong for one of them.
+        let id = debugger.id();
+        let disconnect_arguments = Some(DisconnectArguments {
+            restart: Some(false),
+            terminate_debuggee: None,
+            suspend_debuggee: None,
+        });
+
+        let request = debugger.disconnect(disconnect_arguments);
+        dap_callback(
+            cx.jobs,
+            request,
+            move |editor, _compositor, _response: Value| {
+                editor.debug_adapters.remove_client(id);
+                editor.debug_adapters.unset_active_client();
+                editor.set_status("Debug session ended and debugger disconnected.");
+
+                // Nothing is attached anymore, so no breakpoint is verified. Mirrors the
+                // cleanup the `terminated` event path does -- otherwise the gutter keeps
+                // rendering ● for breakpoints the (now gone) adapter can no longer honour.
+                for breakpoints in editor.breakpoints.values_mut() {
+                    for breakpoint in breakpoints.iter_mut() {
+                        breakpoint.verified = false;
+                    }
+                }
+            },
+        );
     }
 }
 

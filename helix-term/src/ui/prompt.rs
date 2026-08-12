@@ -507,6 +507,11 @@ impl Prompt {
             let inner = block.inner(area).inner(Margin::horizontal(1));
 
             block.render(area, surface);
+            // `Text` now honours `cx.scroll`, and the compositor threads one `Context`
+            // through every layer of a frame - so a Popup rendered earlier would leave
+            // its offset behind and silently scroll this doc box. Not a scrollable
+            // surface: it is sized to its content and clipped by `intersection` above.
+            cx.scroll = None;
             text.render(inner, surface, cx);
         }
 
@@ -540,6 +545,8 @@ impl Prompt {
                 None,
             )
             .into();
+            // Single line of prompt input; never scrolled. See the note above.
+            cx.scroll = None;
             text.render(self.line_area, surface, cx);
         } else {
             let line_width = self.line_area.width as usize;
